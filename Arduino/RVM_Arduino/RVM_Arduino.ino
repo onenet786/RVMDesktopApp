@@ -1,63 +1,158 @@
-// Reverse Vending Machine - Arduino Uno
-// Windows commands: START / STOP / STATUS / RESET / CALIBRATE
+// Reverse Vending Machine - Arduino Uno High-Stability Firmware
+// Configured for E3F-DS10C4 NPN Photoelectric IR Proximity Sensors
+// STATIC SIZING: Reads sensors ONLY AFTER bottle comes to a complete REST at the gate.
 
-const byte irSensorPin = 2;
+#include <Servo.h>
+
+// ---------------- PIN DEFINITIONS ----------------
+const byte irBottomPin = 2;
 const byte trigPin = 3;
 const byte echoPin = 4;
-const byte metalSensorPin = 5;
+const byte metalSensorPin = 5; // NPN Inductive Sensor with voltage divider circuit
+const byte irMiddlePin = 7;
+const byte irTopPin = 8;
+const byte servoPin = 9;
 
-const bool irActiveLow = true;
+// ---- ENTRANCE HARDWARE PINS ----
+const byte newTrigPin = 10;     // Entrance HC-SR04 Trig pin
+const byte newEchoPin = 11;     // Entrance HC-SR04 Echo pin
+const byte newServoPin = 6;      // Entrance Servo pin
 
+// ---------------- SERVO SETTINGS ----------------
+const int gateClosedAngle = 60;
+const int gateOpenAngle = 180;
+
+// ---- ENTRANCE SERVO ANGLE SETTING ----
+const int entranceClosedAngle = 75;   // Entrance gate closed angle
+const int entranceOpenAngle = 90;     // Entrance gate open angle
+
+// ---------------- SENSOR LOGIC SETTINGS ----------------
+const bool IR_DETECTED_STATE = LOW; 
+const bool METAL_DETECTED_STATE = LOW; 
+
+// ---------------- FAST TIMING SETTINGS ----------------
 const unsigned long echoTimeoutUs = 8000;
-const unsigned long scanTimeoutMs = 8000;
-const unsigned long approachTimeoutMs = 2500;
-const unsigned long clearConfirmMs = 120;
-const unsigned long resultCooldownMs = 300;
+const unsigned long approachTimeoutMs = 350;
+const unsigned long resultCooldownMs = 75;
+const unsigned long gateHoldDurationMs = 300;
+const unsigned long clearTimeoutMs = 1200;
 
+const unsigned long servoOpenDelayMs = 250;
+const unsigned long servoCloseDelayMs = 250;
+
+// ---- DELAY SETTINGS ----
+const unsigned long bottleSettleDelayMs = 600;      // Waiting time for bottle to fall & stop completely at gate
+const unsigned long gateOpenDelayMs = 2000;         // Delay before opening drop gate after processing (2 sec)
+const unsigned long bottleProcessingDelayMs = 2500; // Cooldown after sequence completion
+
+// ---------------- ULTRASONIC SETTINGS ----------------
 const byte calibrationReadings = 12;
 const int maxSensorDistanceCM = 80;
 const byte bottleDetectChangeCM = 2;
+const int calibrationBlockedDistanceCM = 12;
+const byte calibrationMaxAttempts = 3;
 
-// Tune these according to bottle speed through the pipe.
-const unsigned long smallMaxDurationMs = 450;
-const unsigned long mediumMaxDurationMs = 1200;
+// ---- ENTRANCE SENSOR SETTINGS ----
+const int entranceTriggerDistanceCM = 15; 
+
+// ---------------- GLOBAL VARIABLES ----------------
+Servo gateServo;
+Servo entranceServo; 
 
 bool machineStarted = false;
-bool scanning = false;
-bool bottleAtUltrasonic = false;
-bool waitingForIrClear = false;
 bool calibrated = false;
+bool bottleProcessing = false;
+bool metalDetectedForNextBottle = false;
+bool waitingForStuckBottleRemoval = false;
 
-int emptyPipeDistanceCM = -1;
-int closestBottleDistanceCM = -1;
-int maxDistanceChangeCM = 0;
+int emptyPipeDistanceCM = -1; 
 
-unsigned long scanStartedAt = 0;
-unsigned long clearStartedAt = 0;
-unsigned long lastResultAt = 0;
+// ---- ENTRANCE TIMEOUT TIMER VARIABLES ----
+unsigned long entranceClearStartTime = 0; 
+bool entranceGateCurrentlyOpen = false;   
 
+bool isMetalDetected()
+{
+  return (digitalRead(metalSensorPin) == METAL_DETECTED_STATE);
+}
+
+// ---------------- SETUP ----------------
 void setup()
 {
   Serial.begin(9600);
 
-  pinMode(irSensorPin, INPUT_PULLUP);
+  pinMode(irBottomPin, INPUT_PULLUP);
+  pinMode(irMiddlePin, INPUT_PULLUP);
+  pinMode(irTopPin, INPUT_PULLUP);
+
+  pinMode(metalSensorPin, INPUT);
+
   pinMode(trigPin, OUTPUT);
   pinMode(echoPin, INPUT);
-  pinMode(metalSensorPin, INPUT); // Make sure external resistor is used if needed
-
   digitalWrite(trigPin, LOW);
 
+  pinMode(newTrigPin, OUTPUT);
+  pinMode(newEchoPin, INPUT);
+  digitalWrite(newTrigPin, LOW);
+  
+  entranceServo.attach(newServoPin);
+  closeEntranceGate(); 
+
+  gateServo.attach(servoPin);
+  closeGate();
+
   Serial.println("READY");
+
   calibrateEmptyPipe();
 }
 
+// ---------------- MAIN LOOP ----------------
 void loop()
 {
   handleSerialCommand();
 
+  if (machineStarted)
+  {
+    int entranceDist = readEntranceDistanceCM();
+    
+    if (entranceDist > 0 && entranceDist <= entranceTriggerDistanceCM)
+    {
+      openEntranceGate();   
+      entranceGateCurrentlyOpen = true;
+      entranceClearStartTime = 0; 
+    }
+    else
+    {
+      if (entranceGateCurrentlyOpen)
+      {
+        if (entranceClearStartTime == 0)
+        {
+          entranceClearStartTime = millis(); 
+        }
+        
+        if (millis() - entranceClearStartTime >= 5000)
+        {
+          closeEntranceGate();  
+          entranceGateCurrentlyOpen = false;
+          entranceClearStartTime = 0;
+        }
+      }
+      else
+      {
+        closeEntranceGate();  
+      }
+    }
+  }
+  else
+  {
+    closeEntranceGate();  
+    entranceGateCurrentlyOpen = false;
+    entranceClearStartTime = 0;
+  }
+
   if (!machineStarted)
   {
-    delay(10);
+    delay(5);
     return;
   }
 
@@ -65,39 +160,56 @@ void loop()
   {
     Serial.println("ERROR:NOT_CALIBRATED");
     machineStarted = false;
-    delay(250);
+    delay(100);
     return;
   }
 
-  bool irDetected = isIrDetected();
+  bool bottomTriggered = (digitalRead(irBottomPin) == IR_DETECTED_STATE);
 
-  if (waitingForIrClear)
+  if (waitingForStuckBottleRemoval)
   {
-    if (!irDetected)
+    bool allClear = digitalRead(irBottomPin) != IR_DETECTED_STATE &&
+                    digitalRead(irMiddlePin) != IR_DETECTED_STATE &&
+                    digitalRead(irTopPin) != IR_DETECTED_STATE;
+    if (allClear)
     {
-      waitingForIrClear = false;
-      clearStartedAt = 0;
+      waitingForStuckBottleRemoval = false;
+      Serial.println("BOTTLE:REMOVED");
     }
-    delay(10);
-    return;
+    else
+    {
+      delay(20);
+      return;
+    }
   }
 
-  if (!scanning && irDetected && (millis() - lastResultAt > resultCooldownMs))
+  if (!bottleProcessing && isMetalDetected())
   {
-    startBottleScan();
+    metalDetectedForNextBottle = true;
   }
 
-  if (scanning)
+  if (bottomTriggered && !bottleProcessing)
   {
-    updateBottleScan(irDetected);
+    bottleProcessing = true;
+    
+    bool metalResult = metalDetectedForNextBottle || isMetalDetected();
+    metalDetectedForNextBottle = false;
+    
+    processIncomingBottle(metalResult);
+    
+    bottleProcessing = false;
   }
 
-  delay(10);
+  delay(5);
 }
 
+// ---------------- SERIAL COMMAND HANDLER ----------------
 void handleSerialCommand()
 {
-  if (Serial.available() == 0) return;
+  if (Serial.available() == 0)
+  {
+    return;
+  }
 
   String command = Serial.readStringUntil('\n');
   command.trim();
@@ -105,205 +217,433 @@ void handleSerialCommand()
 
   if (command == "START")
   {
-    if (!calibrated) calibrateEmptyPipe();
-    machineStarted = calibrated;
-    scanning = false;
-    bottleAtUltrasonic = false;
-    waitingForIrClear = isIrDetected();
-    Serial.println(calibrated ? "MACHINE:STARTED" : "ERROR:NOT_CALIBRATED");
+    waitingForStuckBottleRemoval = false;
+    if (!calibrated)
+    {
+      calibrateEmptyPipe();
+    }
+
+    if (calibrated)
+    {
+      machineStarted = true;
+      metalDetectedForNextBottle = false;
+      closeGate();
+      Serial.println("MACHINE:STARTED");
+    }
+    else
+    {
+      machineStarted = false;
+      Serial.println("ERROR:NOT_CALIBRATED");
+    }
   }
   else if (command == "STOP")
   {
     machineStarted = false;
-    scanning = false;
-    bottleAtUltrasonic = false;
-    waitingForIrClear = false;
+    metalDetectedForNextBottle = false;
+    waitingForStuckBottleRemoval = false;
+    closeGate();
     Serial.println("MACHINE:STOPPED");
   }
   else if (command == "RESET")
   {
-    scanning = false;
-    bottleAtUltrasonic = false;
-    waitingForIrClear = isIrDetected();
+    machineStarted = false;
+    metalDetectedForNextBottle = false;
+    waitingForStuckBottleRemoval = false;
+    closeGate();
     Serial.println("RESET:OK");
   }
   else if (command == "CALIBRATE")
   {
     machineStarted = false;
-    scanning = false;
-    bottleAtUltrasonic = false;
-    waitingForIrClear = false;
+    metalDetectedForNextBottle = false;
+    closeGate();
     calibrateEmptyPipe();
   }
   else if (command == "STATUS")
   {
-    Serial.println(calibrated ? "STATUS:ONLINE" : "STATUS:NOT_CALIBRATED");
+    Serial.print("STATUS:");
+    Serial.print(calibrated ? "ONLINE" : "NOT_CALIBRATED");
+
+    Serial.print(";EMPTY_DISTANCE:");
+    Serial.print(emptyPipeDistanceCM);
+    
+    Serial.print(";METAL_PIN_STATE:");
+    Serial.println(digitalRead(metalSensorPin));
+  }
+  else
+  {
+    Serial.println("ERROR:UNKNOWN_COMMAND");
   }
 }
 
+// ---------------- CALIBRATION ----------------
 void calibrateEmptyPipe()
 {
   Serial.println("CALIBRATION:START");
 
-  int readings[calibrationReadings];
-  int validReadings = 0;
+  calibrated = false;
+  emptyPipeDistanceCM = -1;
 
-  for (int i = 0; i < calibrationReadings; i++)
+  for (byte attempt = 1; attempt <= calibrationMaxAttempts; attempt++)
   {
-    int distance = readDistanceCM();
+    closeGate();
+    delay(200);
 
-    Serial.print("CALIBRATION_RAW_CM:");
-    Serial.println(distance);
+    int readings[calibrationReadings];
+    int validReadings = 0;
 
-    if (distance > 0 && distance <= maxSensorDistanceCM)
+    for (byte i = 0; i < calibrationReadings; i++)
     {
-      readings[validReadings] = distance;
-      validReadings++;
-    }
-    delay(35);
-  }
+      int distance = readDistanceCM();
 
-  if (validReadings < 6)
-  {
-    calibrated = false;
-    emptyPipeDistanceCM = -1;
-    Serial.println("ERROR:CALIBRATION_FAILED");
+      Serial.print("CALIBRATION_RAW_CM:");
+      Serial.println(distance);
+
+      if (distance > 0 && distance <= maxSensorDistanceCM)
+        readings[validReadings++] = distance;
+
+      delay(25);
+    }
+
+    if (validReadings < 6)
+      continue;
+
+    sortReadings(readings, validReadings);
+    int measuredEmptyDistanceCM = readings[validReadings / 2];
+
+    if (measuredEmptyDistanceCM < calibrationBlockedDistanceCM)
+    {
+      Serial.print("CALIBRATION:BLOCKED_DISTANCE_CM:");
+      Serial.println(measuredEmptyDistanceCM);
+      Serial.println("CALIBRATION:CLEARING_CHAMBER");
+      openGate();
+      delay(1500);
+      closeGate();
+      delay(500);
+      Serial.println("CALIBRATION:RETRY");
+      continue;
+    }
+
+    emptyPipeDistanceCM = measuredEmptyDistanceCM;
+    calibrated = true;
+    Serial.print("CALIBRATED:EMPTY_DISTANCE_CM:");
+    Serial.println(emptyPipeDistanceCM);
     return;
   }
 
-  sortReadings(readings, validReadings);
-  emptyPipeDistanceCM = readings[validReadings / 2]; // Median value selection
-  calibrated = true;
+  closeGate();
+  Serial.println("ERROR:CALIBRATION_FAILED");
+}
 
-  Serial.print("CALIBRATED:EMPTY_DISTANCE_CM:");
+// ---------------- BOTTLE PROCESS (STATIC SIZING AT REST) ----------------
+void processIncomingBottle(bool metalDetected)
+{
+  Serial.println("IR:DETECTED_TRIGGER");
+
+  bool settled = false;
+  int closestBottleDistanceCM = -1;
+  int maxDistanceChangeCM = 0;
+
+  int lastDistance = -1;
+  int stableCount = 0;
+
+  unsigned long settleStart = millis();
+
+  // 1. Wait for bottle to drop down completely
+  while (millis() - settleStart < approachTimeoutMs)
+  {
+    int currentDistance = readDistanceCM();
+
+    if (isMetalDetected())
+    {
+      metalDetected = true;
+    }
+
+    if (currentDistance > 0 && currentDistance <= maxSensorDistanceCM)
+    {
+      int changeCM = abs(emptyPipeDistanceCM - currentDistance);
+
+      if (changeCM >= bottleDetectChangeCM)
+      {
+        if (closestBottleDistanceCM == -1 || currentDistance < closestBottleDistanceCM)
+        {
+          closestBottleDistanceCM = currentDistance;
+          maxDistanceChangeCM = changeCM;
+        }
+
+        if (lastDistance != -1 && abs(currentDistance - lastDistance) <= 1)
+        {
+          stableCount++;
+        }
+        else
+        {
+          stableCount = 0;
+        }
+
+        lastDistance = currentDistance;
+
+        if (stableCount >= 2)
+        {
+          settled = true;
+          break;
+        }
+      }
+    }
+
+    delay(10);
+  }
+
+  if (closestBottleDistanceCM == -1)
+  {
+    Serial.println("ERROR:NO_BOTTLE_CHANGE");
+    waitForBottomIRReset(); 
+    return;
+  }
+
+  // ---------------- 2. WAITING FOR BOTTLE TO STOP AT GATE ----------------
+  // Bottle gir kar rukne ka 600ms wait kar rahe hain, is dauran girne wali fake readings ignore hongi.
+  unsigned long waitStart = millis();
+  while (millis() - waitStart < bottleSettleDelayMs)
+  {
+    if (isMetalDetected())
+    {
+      metalDetected = true;
+    }
+    delay(10);
+  }
+
+  // ---------------- 3. READ STATIC BOTTLE SIZE NOW ----------------
+  // Jab bottle gate par ruk chuki hai, TBB hum dekhte hain ke kaunsa sensor blocked hai.
+  bool topIsCurrentlyBlocked    = (digitalRead(irTopPin) == IR_DETECTED_STATE);
+  bool middleIsCurrentlyBlocked = (digitalRead(irMiddlePin) == IR_DETECTED_STATE);
+
+  const char* bottleSize = "SMALL";
+
+  if (topIsCurrentlyBlocked) 
+  {
+    bottleSize = "LARGE";
+  } 
+  else if (middleIsCurrentlyBlocked) 
+  {
+    bottleSize = "MEDIUM";
+  } 
+  else 
+  {
+    bottleSize = "SMALL";
+  }
+
+  unsigned long measurementDurationMs = millis() - settleStart;
+
+  // ---------------- HOLD BOTTLE FOR METAL CHECK ----------------
+  unsigned long holdStart = millis();
+
+  while (millis() - holdStart < gateHoldDurationMs)
+  {
+    if (isMetalDetected())
+    {
+      metalDetected = true;
+    }
+
+    delay(10);
+  }
+
+  // ---------------- SEND RESULT TO SYSTEM ----------------
+  Serial.print("SIZE:");
+  Serial.print(bottleSize);
+
+  Serial.print(";METAL:");
+  Serial.print(metalDetected ? "1" : "0");
+
+  Serial.print(";SETTLED:");
+  Serial.print(settled ? "1" : "0");
+
+  Serial.print(";DURATION:");
+  Serial.print(measurementDurationMs);
+
+  Serial.print(";DISTANCE:");
+  Serial.print(closestBottleDistanceCM);
+
+  Serial.print(";CHANGE:");
+  Serial.print(maxDistanceChangeCM);
+
+  Serial.print(";EMPTY:");
   Serial.println(emptyPipeDistanceCM);
-}
 
-void startBottleScan()
-{
-  scanning = true;
-  bottleAtUltrasonic = false;
-  scanStartedAt = millis();
-  clearStartedAt = 0;
-  closestBottleDistanceCM = -1;
-  maxDistanceChangeCM = 0;
+  delay(gateOpenDelayMs);
 
-  Serial.println("IR:DETECTED");
-}
+  // ---------------- OPEN MAIN GATE ----------------
+  openGate();
+  delay(500);
 
-void updateBottleScan(bool irDetected)
-{
-  unsigned long now = millis();
-  unsigned long elapsedSinceIrMs = now - scanStartedAt;
+  // ---------------- WAIT FOR BOTTLE TO CLEAR ----------------
+  bool cleared = waitForBottleClear(bottleSize);
 
-  int currentDistanceCM = readDistanceCM();
-  bool bottleSeenByUltrasonic = false;
-
-  if (currentDistanceCM > 0 && currentDistanceCM <= maxSensorDistanceCM)
+  if (cleared)
   {
-    int changeCM = abs(emptyPipeDistanceCM - currentDistanceCM);
-    bottleSeenByUltrasonic = changeCM >= bottleDetectChangeCM;
+    Serial.println("BOTTLE:CLEARED");
+  }
+  else
+  {
+    Serial.println("ERROR:CLEAR_TIMEOUT");
+    waitingForStuckBottleRemoval = true;
+  }
 
-    if (bottleSeenByUltrasonic && !bottleAtUltrasonic)
+  // ---------------- CLOSE MAIN GATE ----------------
+  closeGate();
+  delay(servoCloseDelayMs);
+
+  delay(bottleProcessingDelayMs); 
+  delay(resultCooldownMs);
+}
+
+// ---------------- CHECK BOTTLE CLEAR ----------------
+bool waitForBottleClear(const char* bottleSize)
+{
+  unsigned long clearStart = millis();
+  int consecutiveClearReadings = 0;
+
+  while (millis() - clearStart < clearTimeoutMs)
+  {
+    int currentDistance = readDistanceCM();
+    
+    bool bottomClear = (digitalRead(irBottomPin) != IR_DETECTED_STATE);
+    bool middleClear = (digitalRead(irMiddlePin) != IR_DETECTED_STATE);
+    bool topClear = (digitalRead(irTopPin) != IR_DETECTED_STATE);
+    bool sizeSensorClear = bottomClear;
+
+    if (strcmp(bottleSize, "LARGE") == 0)
+      sizeSensorClear = topClear && middleClear && bottomClear;
+    else if (strcmp(bottleSize, "MEDIUM") == 0)
+      sizeSensorClear = middleClear && bottomClear;
+
+    if (currentDistance > 0 && currentDistance <= maxSensorDistanceCM)
     {
-      bottleAtUltrasonic = true;
-      scanStartedAt = now; // Restarts timer to measure bottle length via HC sensor
-      elapsedSinceIrMs = 0;
-      clearStartedAt = 0;
-      Serial.println("HC:DETECTED");
+      int changeCM = abs(emptyPipeDistanceCM - currentDistance);
+
+      if (changeCM < bottleDetectChangeCM && sizeSensorClear)
+      {
+        consecutiveClearReadings++;
+      }
+      else
+      {
+        consecutiveClearReadings = 0;
+      }
+
+      if (consecutiveClearReadings >= 3)
+      {
+        return true;
+      }
+    }
+    else if (sizeSensorClear)
+    {
+      consecutiveClearReadings++;
+
+      if (consecutiveClearReadings >= 5)
+      {
+        return true;
+      }
     }
 
-    if (bottleSeenByUltrasonic && changeCM > maxDistanceChangeCM)
+    delay(15);
+  }
+
+  return false;
+}
+
+// ---------------- WAIT FOR BOTTOM IR RESET ----------------
+void waitForBottomIRReset()
+{
+  unsigned long startTime = millis();
+
+  while (digitalRead(irBottomPin) == IR_DETECTED_STATE)
+  {
+    if (millis() - startTime > 1500)
     {
-      maxDistanceChangeCM = changeCM;
-      closestBottleDistanceCM = currentDistanceCM;
-
-      Serial.print("BOTTLE_DISTANCE_CM:");
-      Serial.println(closestBottleDistanceCM);
+      Serial.println("ERROR:IR_BOTTOM_STUCK_DETECTED");
+      break;
     }
-  }
 
-  if (!bottleAtUltrasonic)
-  {
-    if (elapsedSinceIrMs >= approachTimeoutMs || !irDetected)
-    {
-      finishScanWithError("ERROR:NO_BOTTLE_CHANGE");
-    }
-    return;
-  }
-
-  unsigned long durationMs = now - scanStartedAt;
-
-  if (bottleSeenByUltrasonic && durationMs < scanTimeoutMs)
-  {
-    clearStartedAt = 0;
-    return;
-  }
-
-  if (clearStartedAt == 0)
-  {
-    clearStartedAt = now;
-    return;
-  }
-
-  if ((now - clearStartedAt >= clearConfirmMs) || (durationMs >= scanTimeoutMs))
-  {
-    finishBottleScan(durationMs);
+    delay(10);
   }
 }
 
-void finishBottleScan(unsigned long durationMs)
+// ---------------- MAIN SERVO FUNCTIONS ----------------
+void openGate()
 {
-  // If bottle passed too fast, ensure it's not a glitch
-  if (durationMs < 80 || maxDistanceChangeCM < bottleDetectChangeCM)
-  {
-    finishScanWithError("ERROR:NO_BOTTLE_CHANGE");
-    return;
-  }
-
-  String bottleSize = getBottleSizeByDuration(durationMs);
-  bool metalDetected = (digitalRead(metalSensorPin) == HIGH);
-
-  Serial.print("BOTTLE_LENGTH_MS:");
-  Serial.println(durationMs);
-
-  Serial.print("SIZE:"); Serial.print(bottleSize);
-  Serial.print(";METAL:"); Serial.print(metalDetected ? "1" : "0");
-  Serial.print(";DURATION:"); Serial.print(durationMs);
-  Serial.print(";DISTANCE:"); Serial.print(closestBottleDistanceCM);
-  Serial.print(";CHANGE:"); Serial.print(maxDistanceChangeCM);
-  Serial.print(";EMPTY:"); Serial.println(emptyPipeDistanceCM);
-
-  finishScan();
+  gateServo.write(gateOpenAngle);
+  Serial.println("GATE:OPEN");
 }
 
-String getBottleSizeByDuration(unsigned long durationMs)
+void closeGate()
 {
-  if (durationMs <= smallMaxDurationMs)  return "SMALL";
-  if (durationMs <= mediumMaxDurationMs) return "MEDIUM";
-  return "LARGE";
+  gateServo.write(gateClosedAngle);
+  Serial.println("GATE:CLOSED");
 }
 
-bool isIrDetected()
+// ---- ENTRANCE SERVO FUNCTIONS ----
+void openEntranceGate()
 {
-  int value = digitalRead(irSensorPin);
-  return irActiveLow ? (value == LOW) : (value == HIGH);
+  entranceServo.write(entranceOpenAngle);
+  Serial.println("ENTRANCE_GATE:OPEN");
 }
 
+void closeEntranceGate()
+{
+  entranceServo.write(entranceClosedAngle);
+  Serial.println("ENTRANCE_GATE:CLOSED");
+}
+
+// ---------------- HC-SR04 DISTANCE FUNCTION ----------------
 int readDistanceCM()
 {
   digitalWrite(trigPin, LOW);
   delayMicroseconds(2);
+
   digitalWrite(trigPin, HIGH);
   delayMicroseconds(10);
+
   digitalWrite(trigPin, LOW);
 
   unsigned long duration = pulseIn(echoPin, HIGH, echoTimeoutUs);
-  if (duration == 0) return -1;
 
-  return duration / 58;
+  if (duration == 0)
+  {
+    return -1;
+  }
+
+  int distance = duration / 58;
+
+  if (distance <= 0 || distance > maxSensorDistanceCM)
+  {
+    return -1;
+  }
+
+  return distance;
 }
 
+// ---- ENTRANCE HC-SR04 DISTANCE FUNCTION ----
+int readEntranceDistanceCM()
+{
+  digitalWrite(newTrigPin, LOW);
+  delayMicroseconds(2);
+  
+  digitalWrite(newTrigPin, HIGH);
+  delayMicroseconds(10);
+  
+  digitalWrite(newTrigPin, LOW);
+
+  unsigned long duration = pulseIn(newEchoPin, HIGH, 15000); 
+
+  if (duration == 0)
+  {
+    return -1;
+  }
+
+  int distance = duration / 58;
+  return distance;
+}
+
+// ---------------- MEDIAN SORT ----------------
 void sortReadings(int readings[], int count)
 {
   for (int i = 0; i < count - 1; i++)
@@ -318,19 +658,4 @@ void sortReadings(int readings[], int count)
       }
     }
   }
-}
-
-void finishScanWithError(const char *errorMessage)
-{
-  Serial.println(errorMessage);
-  finishScan();
-}
-
-void finishScan()
-{
-  scanning = false;
-  bottleAtUltrasonic = false;
-  waitingForIrClear = isIrDetected();
-  lastResultAt = millis();
-  digitalWrite(trigPin, LOW);
 }

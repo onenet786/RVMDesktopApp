@@ -1,12 +1,14 @@
 using System;
 using System.Diagnostics;
 using System.IO.Ports;
+using System.Text;
 
 namespace RVMDesktopApp;
 
 public class SerialManager : IDisposable
 {
     private readonly object _portLock = new();
+    private readonly StringBuilder _receiveBuffer = new();
     private SerialPort? _port;
 
     public event Action<string>? DataReceived;
@@ -32,10 +34,10 @@ public class SerialManager : IDisposable
             _port = new SerialPort(port, baudRate)
             {
                 NewLine = "\n",
-                ReadTimeout = 2000,
                 WriteTimeout = 500
             };
 
+            _receiveBuffer.Clear();
             _port.DataReceived += OnDataReceived;
             _port.Open();
         }
@@ -89,6 +91,7 @@ public class SerialManager : IDisposable
             finally
             {
                 _port = null;
+                _receiveBuffer.Clear();
             }
         }
     }
@@ -103,7 +106,7 @@ public class SerialManager : IDisposable
     {
         try
         {
-            string? line;
+            var messages = new List<string>();
 
             lock (_portLock)
             {
@@ -112,22 +115,45 @@ public class SerialManager : IDisposable
                     return;
                 }
 
-                line = _port.ReadLine()?.Trim();
+                // DataReceived can contain partial lines or several Arduino messages at once.
+                // Read everything currently buffered and publish each complete line in order.
+                _receiveBuffer.Append(_port.ReadExisting());
+
+                int newlineIndex;
+                while ((newlineIndex = IndexOfNewLine(_receiveBuffer)) >= 0)
+                {
+                    string line = _receiveBuffer.ToString(0, newlineIndex).Trim();
+                    _receiveBuffer.Remove(0, newlineIndex + 1);
+
+                    if (!string.IsNullOrEmpty(line))
+                    {
+                        messages.Add(line);
+                    }
+                }
             }
 
-            if (!string.IsNullOrEmpty(line))
+            foreach (string message in messages)
             {
-                DataReceived?.Invoke(line);
+                DataReceived?.Invoke(message);
             }
-        }
-        catch (TimeoutException)
-        {
-            // Expected if a partial line arrives before the newline.
         }
         catch (Exception ex)
         {
             ReportError(ex);
         }
+    }
+
+    private static int IndexOfNewLine(StringBuilder buffer)
+    {
+        for (int i = 0; i < buffer.Length; i++)
+        {
+            if (buffer[i] == '\n')
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     private void ReportError(Exception ex)

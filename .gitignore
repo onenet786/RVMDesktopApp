@@ -98,6 +98,7 @@ $RECYCLE.BIN/
 *.dbproj.schemaview
 
 # Local configuration files
+config.txt
 appsettings.Development.json
 appsettings.Local.json
 secrets.json

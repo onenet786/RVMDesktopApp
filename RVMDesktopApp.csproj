@@ -4,8 +4,11 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <ApplicationIcon>Assets\RvmIcon.ico</ApplicationIcon>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Prevent generated files from alternate build folders being compiled as source. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);tmp-build-obj\**;tmp-build-output\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
@@ -14,7 +17,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Resource Include="Assets\RvmIcon.ico" />
+    <Resource Include="Assets\RvmIconSource.png" />
+    <Resource Include="Assets\RvmLogo.png" />
     <Content Include="Ads\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="config.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="config.example.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

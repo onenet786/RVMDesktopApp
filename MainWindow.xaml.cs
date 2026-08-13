@@ -12,12 +12,14 @@ namespace RVMDesktopApp;
 
 public partial class MainWindow : Window
 {
-    private const string DefaultComPort = "COM25";
-    private const string DefaultMaterial = "PLASTIC";
-    private static readonly TimeSpan ScanTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan ScanTimeout = TimeSpan.FromSeconds(25);
+    private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".mp4", ".avi", ".wmv", ".mkv", ".mov", ".m4v" };
 
+    private readonly AppSettings settings = AppSettings.Load();
     private readonly SerialManager serial = new();
     private readonly DispatcherTimer scanTimer = new();
+    private Guid sessionId = Guid.NewGuid();
 
     private bool databaseAvailable;
     private bool machineStarted;
@@ -27,9 +29,12 @@ public partial class MainWindow : Window
     private int mediumCount;
     private int largeCount;
     private int rejectedCount;
+    private bool suppressNextCleanupError;
+    private BottleResult? pendingBottleResult;
+    private int pendingBottlePoints;
 
-    private readonly ObservableCollection<string> telemetryLog = new();
-    private readonly List<string> adPlaylist = new();
+    private readonly ObservableCollection<string> telemetryLog = [];
+    private readonly List<string> adPlaylist = [];
     private int adPlaylistIndex;
 
     public MainWindow()
@@ -39,6 +44,7 @@ public partial class MainWindow : Window
         Loaded += MainWindow_Loaded;
         Closed += MainWindow_Closed;
         serial.DataReceived += Serial_DataReceived;
+        serial.ErrorReceived += Serial_ErrorReceived;
         AdvertisementPlayer.MediaFailed += AdvertisementPlayer_MediaFailed;
 
         scanTimer.Interval = ScanTimeout;
@@ -49,6 +55,7 @@ public partial class MainWindow : Window
 
     private void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
+        StartInstructionVideo();
         StartAdvertisement();
         CheckDatabase();
         ConnectArduino();
@@ -56,6 +63,8 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
+        InstructionPlayer.Close();
+        InstructionPlayer.Source = null;
         AdvertisementPlayer.Close();
         AdvertisementPlayer.Source = null;
         serial.Disconnect();
@@ -75,9 +84,7 @@ public partial class MainWindow : Window
         BottleInfoText.Text = "Remove bottle and try again";
 
         if (serial.IsConnected)
-        {
             serial.SendCommand("RESET");
-        }
     }
 
     private void Window_KeyDown(object sender, KeyEventArgs e)
@@ -104,6 +111,11 @@ public partial class MainWindow : Window
 
         switch (e.Key)
         {
+            case Key.Enter:
+                CompleteSessionToWallet();
+                e.Handled = true;
+                break;
+
             case Key.D0:
             case Key.NumPad0:
                 StartMachine();
@@ -159,16 +171,13 @@ public partial class MainWindow : Window
             Multiselect = true
         };
 
-        if (dialog.ShowDialog() != true)
+        if (dialog.ShowDialog() is not true)
         {
             return;
         }
 
         adPlaylist.Clear();
-        foreach (string file in dialog.FileNames)
-        {
-            adPlaylist.Add(file);
-        }
+        adPlaylist.AddRange(dialog.FileNames);
 
         adPlaylistIndex = 0;
         PlayAdVideo(adPlaylist[0]);
@@ -193,29 +202,50 @@ public partial class MainWindow : Window
         }
     }
 
+    private void StartInstructionVideo()
+    {
+        string? path = FindVideoFiles(settings.InstructionVideoFolder).FirstOrDefault();
+        if (path == null)
+        {
+            LogTelemetry($"[VIDEO] No instruction video found in: {settings.InstructionVideoFolder}");
+            return;
+        }
+
+        InstructionPlayer.Source = new Uri(path);
+        InstructionPlaceholder.Visibility = Visibility.Collapsed;
+        InstructionPlayer.Visibility = Visibility.Visible;
+        InstructionPlayer.Play();
+        LogTelemetry($"[VIDEO] Instruction video loaded: {Path.GetFileName(path)}");
+    }
+
+    private void InstructionPlayer_MediaEnded(object sender, RoutedEventArgs e)
+    {
+        InstructionPlayer.Position = TimeSpan.Zero;
+        InstructionPlayer.Play();
+    }
+
     private void AdvertisementPlayer_MediaFailed(object? sender, ExceptionRoutedEventArgs e)
     {
         Debug.WriteLine($"Media playback failed: {e.ErrorException}");
-        BottleInfoText.Text = "Advertisement playback failed";
-        AdvertisementPlayer.Visibility = Visibility.Collapsed;
+        BottleInfoText.Text = "Skipping unavailable advertisement";
+        LogTelemetry($"[AD] Playback failed; skipping: {e.ErrorException.Message}");
+        PlayNextAd();
     }
 
     private void StartAdvertisement()
     {
-        string? adPath = FindAdFile(Path.Combine(AppContext.BaseDirectory, "Ads"))
-            ?? FindAdFile(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "Ads")));
-
-        if (adPath == null)
+        adPlaylist.Clear();
+        adPlaylist.AddRange(FindVideoFiles(settings.AdvertisementVideoFolder));
+        if (adPlaylist.Count == 0)
         {
             AdvertisementPlayer.Visibility = Visibility.Collapsed;
+            LogTelemetry($"[AD] No videos found in: {settings.AdvertisementVideoFolder}");
             return;
         }
 
-        adPlaylist.Clear();
-        adPlaylist.Add(adPath);
         adPlaylistIndex = 0;
-        PlayAdVideo(adPath);
-        LogTelemetry($"[AD] Auto-loaded: {Path.GetFileName(adPath)}");
+        PlayAdVideo(adPlaylist[0]);
+        LogTelemetry($"[AD] Loaded {adPlaylist.Count} video(s) from {settings.AdvertisementVideoFolder}");
     }
 
     private void PlayAdVideo(string path)
@@ -240,26 +270,25 @@ public partial class MainWindow : Window
         LogTelemetry($"[AD] Now playing: {Path.GetFileName(adPlaylist[adPlaylistIndex])}");
     }
 
-    private static string? FindAdFile(string directory)
+    private static IEnumerable<string> FindVideoFiles(string directory)
     {
         if (!Directory.Exists(directory))
         {
-            return null;
+            return [];
         }
 
-        foreach (string name in new[] { "advertisement.mp4", "adver.mp4" })
-        {
-            string path = Path.Combine(directory, name);
-            if (File.Exists(path))
-            {
-                return path;
-            }
-        }
-
-        return null;
+        return Directory.EnumerateFiles(directory)
+            .Where(path => VideoExtensions.Contains(Path.GetExtension(path)))
+            .OrderBy(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase)
+            .ToArray();
     }
 
     private void CheckDatabase()
+    {
+        RefreshDatabaseConnection();
+    }
+
+    private bool RefreshDatabaseConnection()
     {
         databaseAvailable = DatabaseManager.TryOpen(out string message);
 
@@ -267,7 +296,8 @@ public partial class MainWindow : Window
         {
             DbStatusText.Text = "DB: ONLINE";
             DbDot.Fill = Brushes.LightGreen;
-            LogTelemetry($"[DB] Connected successfully");
+            LogTelemetry("[DB] Connected successfully");
+            RefreshLeaderboard();
         }
         else
         {
@@ -276,22 +306,37 @@ public partial class MainWindow : Window
             BottleInfoText.Text = message;
             LogTelemetry($"[DB] Connection failed: {message}");
         }
+
+        return databaseAvailable;
+    }
+
+    private void RefreshLeaderboard()
+    {
+        try
+        {
+            LeaderboardList.ItemsSource = DatabaseManager.GetLeaderboard().DefaultView;
+        }
+        catch (Exception ex)
+        {
+            LeaderboardList.ItemsSource = null;
+            LogTelemetry($"[DB] Leaderboard unavailable: {ex.Message}");
+        }
     }
 
     private void ConnectArduino()
     {
         try
         {
-            serial.Connect(DefaultComPort);
-            ConnectionText.Text = $"HARDWARE: {DefaultComPort}";
+            serial.Connect(settings.ArduinoPort, settings.ArduinoBaud);
+            ConnectionText.Text = $"HARDWARE: {settings.ArduinoPort}";
             ConnectionText.Foreground = Brushes.LightGreen;
             StatusDot.Fill = Brushes.LightGreen;
             StatusText.Text = "Calibrating...";
             StatusText.Foreground = Brushes.Gold;
             BottleInfoText.Text = "Keep pipe empty";
             MachineStateText.Text = "MACHINE: CALIBRATING";
-            LogTelemetry($"[HARDWARE] Connected on {DefaultComPort}");
-            LogTelemetry($"[CMD] CALIBRATE");
+            LogTelemetry($"[HARDWARE] Connected on {settings.ArduinoPort} at {settings.ArduinoBaud} baud");
+            LogTelemetry("[CMD] CALIBRATE");
             serial.SendCommand("CALIBRATE");
         }
         catch (Exception ex)
@@ -299,7 +344,9 @@ public partial class MainWindow : Window
             ConnectionText.Text = "HARDWARE: OFFLINE";
             ConnectionText.Foreground = Brushes.OrangeRed;
             StatusDot.Fill = Brushes.OrangeRed;
-            BottleInfoText.Text = ex.Message;
+            StatusText.Text = "Hardware Offline";
+            StatusText.Foreground = Brushes.OrangeRed;
+            BottleInfoText.Text = $"Check {settings.ArduinoPort} connection or update config.txt";
             MachineStateText.Text = "MACHINE: ERROR";
             LogTelemetry($"[HARDWARE] Connection failed: {ex.Message}");
         }
@@ -325,7 +372,7 @@ public partial class MainWindow : Window
         scanTimer.Stop();
         StatusText.Text = "Machine Started";
         StatusText.Foreground = Brushes.LimeGreen;
-        BottleInfoText.Text = "Insert your plastic bottle";
+        BottleInfoText.Text = "Insert a plastic bottle or metal can";
         MachineStateText.Text = "MACHINE: RUNNING";
         LogTelemetry("[CMD] START");
     }
@@ -357,13 +404,32 @@ public partial class MainWindow : Window
         });
     }
 
+    private void Serial_ErrorReceived(Exception error)
+    {
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (!IsLoaded)
+            {
+                return;
+            }
+
+            ConnectionText.Text = "HARDWARE: ERROR";
+            ConnectionText.Foreground = Brushes.OrangeRed;
+            StatusDot.Fill = Brushes.OrangeRed;
+            StatusText.Text = "Hardware connection error";
+            StatusText.Foreground = Brushes.OrangeRed;
+            BottleInfoText.Text = "Reconnect the hardware and press 0 to start";
+            LogTelemetry($"[HARDWARE] Serial error: {error.Message}");
+        });
+    }
+
     private void ProcessArduinoMessage(string message)
     {
         LogTelemetry($"[RX] {message}");
 
         if (message == "READY" || message == "STATUS:ONLINE")
         {
-            ConnectionText.Text = $"HARDWARE: {DefaultComPort}";
+            ConnectionText.Text = $"HARDWARE: {settings.ArduinoPort}";
             ConnectionText.Foreground = Brushes.LightGreen;
             StatusDot.Fill = Brushes.LightGreen;
             return;
@@ -374,6 +440,24 @@ public partial class MainWindow : Window
             StatusText.Text = "Calibrating...";
             StatusText.Foreground = Brushes.Gold;
             BottleInfoText.Text = "Keep pipe empty";
+            MachineStateText.Text = "MACHINE: CALIBRATING";
+            return;
+        }
+
+        if (message == "CALIBRATION:CLEARING_CHAMBER")
+        {
+            StatusText.Text = "Clearing chamber...";
+            StatusText.Foreground = Brushes.Gold;
+            BottleInfoText.Text = "Object detected within 12 cm; opening drop gate";
+            MachineStateText.Text = "MACHINE: CLEARING";
+            return;
+        }
+
+        if (message == "CALIBRATION:RETRY")
+        {
+            StatusText.Text = "Recalibrating...";
+            StatusText.Foreground = Brushes.Gold;
+            BottleInfoText.Text = "Checking empty chamber again";
             MachineStateText.Text = "MACHINE: CALIBRATING";
             return;
         }
@@ -416,6 +500,16 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (message == "IR:DETECTED_TRIGGER")
+        {
+            StatusText.Text = "Item held for scan";
+            StatusText.Foreground = Brushes.Gold;
+            BottleInfoText.Text = "Measuring item";
+            scanTimer.Stop();
+            scanTimer.Start();
+            return;
+        }
+
         if (message.StartsWith("BOTTLE_LENGTH_CM:", StringComparison.OrdinalIgnoreCase))
         {
             string value = message["BOTTLE_LENGTH_CM:".Length..].Trim();
@@ -432,8 +526,23 @@ public partial class MainWindow : Window
 
         if (message.StartsWith("SIZE:", StringComparison.OrdinalIgnoreCase))
         {
-            scanTimer.Stop();
             ProcessBottleResult(message);
+            return;
+        }
+
+        if (message == "BOTTLE:CLEARED")
+        {
+            CommitPendingBottle();
+            return;
+        }
+
+        if (message == "BOTTLE:REMOVED")
+        {
+            StatusText.Text = "Ready";
+            StatusText.Foreground = Brushes.LimeGreen;
+            BottleInfoText.Text = "Insert the next item";
+            MachineStateText.Text = "MACHINE: RUNNING";
+            LogTelemetry("[SAFETY] Blockage cleared; scanner re-enabled");
             return;
         }
 
@@ -446,6 +555,25 @@ public partial class MainWindow : Window
 
     private void ProcessArduinoError(string message)
     {
+        if (message == "ERROR:CLEAR_TIMEOUT")
+        {
+            pendingBottleResult = null;
+            pendingBottlePoints = 0;
+            StatusText.Text = "Bottle stuck";
+            StatusText.Foreground = Brushes.OrangeRed;
+            BottleInfoText.Text = "Remove the bottle before inserting another item";
+            MachineStateText.Text = "MACHINE: BLOCKED";
+            LogTelemetry("[SAFETY] Drop not confirmed; points cancelled");
+            return;
+        }
+
+        if (suppressNextCleanupError)
+        {
+            suppressNextCleanupError = false;
+            LogTelemetry($"[IGNORE-ERROR] {message}");
+            return;
+        }
+
         if (message == "ERROR:NO_BOTTLE_CHANGE")
         {
             StatusText.Text = "Ready";
@@ -465,8 +593,8 @@ public partial class MainWindow : Window
             "ERROR:NO_DISTANCE" => "Could not measure bottle length",
             "ERROR:SCAN_TIMEOUT" => "Scan timed out. Remove bottle and try again",
             "ERROR:CALIBRATION_FAILED" => "Calibration failed. Keep pipe empty and restart",
-            "ERROR:NOT_CALIBRATED" => "Arduino not calibrated",
-            _ => "Arduino scan error"
+            "ERROR:NOT_CALIBRATED" => "Hardware not calibrated",
+            _ => "Hardware scan error"
         };
     }
 
@@ -479,23 +607,43 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (result.Size == "UNKNOWN" || result.Material == "METAL")
+        scanTimer.Stop();
+        bool accepted = result.Size != "UNKNOWN" && result.Material != "REJECT";
+
+        if (!accepted)
         {
             rejectedCount++;
             RejectedCountText.Text = rejectedCount.ToString();
 
             StatusText.Text = "Rejected";
             StatusText.Foreground = Brushes.OrangeRed;
-            BottleInfoText.Text = result.Material == "METAL"
-                ? "Metal item detected"
-                : "Invalid bottle size";
+            BottleInfoText.Text = "Invalid item";
 
             LogTelemetry($"[REJECT] Size={result.Size} Material={result.Material}");
             SaveTransaction(result, 0, false);
             return;
         }
 
-        int points = GetPoints(result);
+        pendingBottlePoints = GetPoints(result);
+        pendingBottleResult = result;
+        StatusText.Text = "Confirming drop...";
+        StatusText.Foreground = Brushes.Gold;
+        BottleInfoText.Text = $"{result.Size} {result.Material.ToLowerInvariant()} detected";
+        LogTelemetry($"[PENDING] Size={result.Size} Material={result.Material} Points={pendingBottlePoints}");
+    }
+
+    private void CommitPendingBottle()
+    {
+        if (!machineStarted || pendingBottleResult is null)
+        {
+            LogTelemetry("[DROP] Clear confirmation received without a pending item");
+            return;
+        }
+
+        BottleResult result = pendingBottleResult;
+        int points = pendingBottlePoints;
+        pendingBottleResult = null;
+        pendingBottlePoints = 0;
         totalItems++;
         totalPoints += points;
 
@@ -515,15 +663,18 @@ public partial class MainWindow : Window
                 break;
         }
 
+        suppressNextCleanupError = true;
+
         StatusText.Text = "Accepted";
         StatusText.Foreground = Brushes.LimeGreen;
+        string itemDescription = result.Material.ToLowerInvariant();
         BottleInfoText.Text = result.DurationMs > 0
-            ? $"{result.Size} plastic bottle - {points} points | Length: {result.DurationMs} ms"
-            : $"{result.Size} plastic bottle - {points} points";
+            ? $"{result.Size} {itemDescription} - {points} points | Length: {result.DurationMs} ms"
+            : $"{result.Size} {itemDescription} - {points} points";
         TotalItemsText.Text = totalItems.ToString();
         TotalPointsText.Text = totalPoints.ToString();
 
-        LogTelemetry($"[ACCEPT] Size={result.Size} Points={points} Total={totalPoints}");
+        LogTelemetry($"[ACCEPT] Size={result.Size} Material={result.Material} Points={points} Total={totalPoints}");
         SaveTransaction(result, points, true);
     }
 
@@ -542,11 +693,6 @@ public partial class MainWindow : Window
         }
 
         // Fallback values must match the defaults in Database.sql.
-        if (result.Material == "METAL")
-        {
-            return 0;
-        }
-
         return result.Size switch
         {
             "SMALL" => 5,
@@ -554,6 +700,72 @@ public partial class MainWindow : Window
             "LARGE" => 15,
             _ => 0
         };
+    }
+
+    private void CompleteSessionToWallet()
+    {
+        if (!machineStarted)
+        {
+            StatusText.Text = "Start recycling first";
+            StatusText.Foreground = Brushes.OrangeRed;
+            return;
+        }
+
+        if (totalItems == 0)
+        {
+            StatusText.Text = "No items to credit";
+            StatusText.Foreground = Brushes.OrangeRed;
+            BottleInfoText.Text = "Insert an item before using your wallet";
+            return;
+        }
+
+        // A previous transient query failure may have marked the cached state as
+        // offline. Recheck now instead of permanently blocking the wallet dialog.
+        if (!databaseAvailable && !RefreshDatabaseConnection())
+        {
+            StatusText.Text = "Wallet unavailable";
+            StatusText.Foreground = Brushes.OrangeRed;
+            BottleInfoText.Text = "Connect the database before crediting a wallet";
+            return;
+        }
+
+        var walletWindow = new WalletPhoneWindow(totalItems, totalPoints) { Owner = this };
+        if (walletWindow.ShowDialog() is not true)
+        {
+            return;
+        }
+
+        string phoneNumber = walletWindow.PhoneNumber;
+        try
+        {
+            DatabaseManager.CreditWallet(phoneNumber, totalPoints, sessionId);
+            RefreshLeaderboard();
+
+            LogTelemetry($"[WALLET] Credited {totalPoints} point(s) to {phoneNumber}");
+            StopMachine();
+            StatusText.Text = "Wallet credited";
+            StatusText.Foreground = Brushes.LimeGreen;
+            BottleInfoText.Text = $"{totalPoints} points sent to wallet {phoneNumber}";
+            ResetSession();
+        }
+        catch (Exception ex)
+        {
+            databaseAvailable = false;
+            DbStatusText.Text = "DB: OFFLINE";
+            DbDot.Fill = Brushes.OrangeRed;
+            StatusText.Text = "Wallet credit failed";
+            StatusText.Foreground = Brushes.OrangeRed;
+            BottleInfoText.Text = $"Wallet was not credited: {ex.Message}";
+            LogTelemetry($"[WALLET] Credit failed: {ex.Message}");
+        }
+    }
+
+    private void ResetSession()
+    {
+        sessionId = Guid.NewGuid();
+        totalItems = totalPoints = smallCount = mediumCount = largeCount = rejectedCount = 0;
+        TotalItemsText.Text = SmallCountText.Text = MediumCountText.Text = LargeCountText.Text = RejectedCountText.Text = "0";
+        TotalPointsText.Text = "0";
     }
 
     private void SaveTransaction(BottleResult result, int points, bool accepted)
@@ -565,7 +777,8 @@ public partial class MainWindow : Window
 
         try
         {
-            DatabaseManager.SaveTransaction(result.Size, result.Material, points, accepted);
+            DatabaseManager.SaveTransaction(
+                sessionId, result.Size, result.Material, points, accepted);
         }
         catch
         {
@@ -610,7 +823,7 @@ public partial class MainWindow : Window
                     break;
 
                 case "METAL":
-                    result.Material = pair[1] == "1" ? "METAL" : DefaultMaterial;
+                    result.Material = pair[1] == "1" ? "CAN" : "PLASTIC";
                     break;
 
                 case "DISTANCE":

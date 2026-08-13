@@ -14,7 +14,18 @@ public partial class App : Application
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+
+        Window startupWindow = IsPortraitDisplay(
+            SystemParameters.PrimaryScreenWidth,
+            SystemParameters.PrimaryScreenHeight)
+            ? new MainWindow()
+            : new LandscapeWindow();
+
+        MainWindow = startupWindow;
+        startupWindow.Show();
     }
+
+    internal static bool IsPortraitDisplay(double width, double height) => height > width;
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
