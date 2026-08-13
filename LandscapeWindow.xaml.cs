@@ -25,9 +25,12 @@ public partial class LandscapeWindow : Window
     private bool machineStarted;
     private int totalItems;
     private int totalPoints;
-    private int smallCount;
-    private int mediumCount;
-    private int largeCount;
+    private int plasticSmallCount;
+    private int plasticMediumCount;
+    private int plasticLargeCount;
+    private int canSmallCount;
+    private int canMediumCount;
+    private int canLargeCount;
     private int rejectedCount;
     private bool suppressNextCleanupError;
     private BottleResult? pendingBottleResult;
@@ -647,21 +650,7 @@ public partial class LandscapeWindow : Window
         totalItems++;
         totalPoints += points;
 
-        switch (result.Size)
-        {
-            case "SMALL":
-                smallCount++;
-                SmallCountText.Text = smallCount.ToString();
-                break;
-            case "MEDIUM":
-                mediumCount++;
-                MediumCountText.Text = mediumCount.ToString();
-                break;
-            case "LARGE":
-                largeCount++;
-                LargeCountText.Text = largeCount.ToString();
-                break;
-        }
+        IncrementMaterialSizeCounter(result.Material, result.Size);
 
         suppressNextCleanupError = true;
 
@@ -676,6 +665,7 @@ public partial class LandscapeWindow : Window
 
         LogTelemetry($"[ACCEPT] Size={result.Size} Material={result.Material} Points={points} Total={totalPoints}");
         SaveTransaction(result, points, true);
+        AcceptedItemVideoWindow.ShowFor(this, result.Material);
     }
 
     private int GetPoints(BottleResult result)
@@ -763,9 +753,27 @@ public partial class LandscapeWindow : Window
     private void ResetSession()
     {
         sessionId = Guid.NewGuid();
-        totalItems = totalPoints = smallCount = mediumCount = largeCount = rejectedCount = 0;
-        TotalItemsText.Text = SmallCountText.Text = MediumCountText.Text = LargeCountText.Text = RejectedCountText.Text = "0";
+        totalItems = totalPoints = plasticSmallCount = plasticMediumCount = plasticLargeCount =
+            canSmallCount = canMediumCount = canLargeCount = rejectedCount = 0;
+        TotalItemsText.Text = PlasticSmallCountText.Text = PlasticMediumCountText.Text = PlasticLargeCountText.Text =
+            CanSmallCountText.Text = CanMediumCountText.Text = CanLargeCountText.Text = RejectedCountText.Text = "0";
         TotalPointsText.Text = "0";
+    }
+
+    private void IncrementMaterialSizeCounter(string material, string size)
+    {
+        if (material.Equals("PLASTIC", StringComparison.OrdinalIgnoreCase))
+        {
+            if (size == "SMALL") PlasticSmallCountText.Text = (++plasticSmallCount).ToString();
+            else if (size == "MEDIUM") PlasticMediumCountText.Text = (++plasticMediumCount).ToString();
+            else if (size == "LARGE") PlasticLargeCountText.Text = (++plasticLargeCount).ToString();
+        }
+        else if (material.Equals("CAN", StringComparison.OrdinalIgnoreCase))
+        {
+            if (size == "SMALL") CanSmallCountText.Text = (++canSmallCount).ToString();
+            else if (size == "MEDIUM") CanMediumCountText.Text = (++canMediumCount).ToString();
+            else if (size == "LARGE") CanLargeCountText.Text = (++canLargeCount).ToString();
+        }
     }
 
     private void SaveTransaction(BottleResult result, int points, bool accepted)

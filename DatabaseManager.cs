@@ -173,15 +173,15 @@ public static class DatabaseManager
         Get(
             """
             SELECT TOP 5
-                ROW_NUMBER() OVER (ORDER BY PointsBalance DESC, LastUpdated ASC) AS Rank,
+                ROW_NUMBER() OVER (ORDER BY wallet.PointsBalance DESC, wallet.LastUpdated ASC) AS Rank,
                 CASE
-                    WHEN LEN(PhoneNumber) > 7
-                        THEN LEFT(PhoneNumber, 3) + REPLICATE('*', LEN(PhoneNumber) - 6) + RIGHT(PhoneNumber, 3)
-                    ELSE PhoneNumber
+                    WHEN LEN(wallet.PhoneNumber) > 7
+                        THEN LEFT(wallet.PhoneNumber, 3) + REPLICATE('*', LEN(wallet.PhoneNumber) - 6) + RIGHT(wallet.PhoneNumber, 3)
+                    ELSE wallet.PhoneNumber
                 END AS PhoneNumber,
-                PointsBalance
-            FROM dbo.WalletAccounts
-            ORDER BY PointsBalance DESC, LastUpdated ASC;
+                wallet.PointsBalance
+            FROM dbo.WalletAccounts AS wallet
+            ORDER BY wallet.PointsBalance DESC, wallet.LastUpdated ASC;
             """);
 
     private static DataTable Get(string sql)

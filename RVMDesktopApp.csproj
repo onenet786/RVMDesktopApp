@@ -20,6 +20,8 @@
     <Resource Include="Assets\RvmIcon.ico" />
     <Resource Include="Assets\RvmIconSource.png" />
     <Resource Include="Assets\RvmLogo.png" />
+    <Content Include="Assets\DancingCan.mp4" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\DancingPlastic.mp4" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Ads\**\*" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="config.txt" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="config.example.txt" CopyToOutputDirectory="PreserveNewest" />
